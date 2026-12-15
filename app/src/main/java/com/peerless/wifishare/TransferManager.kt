@@ -24,7 +24,7 @@ data class TransferItem(
     val size: Long,
     val uri: Uri? = null,
     var progress: Int = 0,
-    var status: String = "Pending" // Pending, Waiting Approval, Transferring, Success, Failed
+    var status: String = "Pending"
 )
 
 data class IncomingBatchRequest(
@@ -54,43 +54,79 @@ object TransferManager {
     private var activeJob: Job? = null
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
+    // Safely resets sockets, pairing, and pending requests when switching between Send and Receive
+    fun resetForModeSwitch() {
+        stopAll()
+        peerIp = null
+        currentCode = ""
+        isPaired.value = false
+        incomingRequest.value = null
+        archiveCompletedFromMainList()
+    }
+
     fun startReceiver(context: Context, code: String) {
+        val appContext = context.applicationContext
         stopAll()
         isReceiverMode = true
         currentCode = code
         isPaired.value = false
+        peerIp = null
 
         activeJob = scope.launch {
             try {
-                udpSocket = DatagramSocket(null).apply {
+                // Brief pause to allow OS to release previous UDP/TCP ports cleanly
+                delay(150)
+
+                val udp = DatagramSocket(null).apply {
                     reuseAddress = true
                     bind(InetSocketAddress(UDP_PORT))
                 }
-                serverSocket = ServerSocket(TCP_PORT)
+                udpSocket = udp
 
+                val tcp = ServerSocket().apply {
+                    reuseAddress = true
+                    bind(InetSocketAddress(TCP_PORT))
+                }
+                serverSocket = tcp
+
+                // Accept TCP connections in a child coroutine
                 launch {
-                    while (isActive) {
-                        val client = serverSocket?.accept() ?: break
-                        handleIncomingBatchClient(context, client)
+                    while (isActive && !tcp.isClosed) {
+                        try {
+                            val client = tcp.accept()
+                            handleIncomingBatchClient(appContext, client)
+                        } catch (_: SocketException) {
+                            break
+                        } catch (_: Exception) {
+                            if (!isActive) break
+                        }
                     }
                 }
 
                 val buffer = ByteArray(1024)
-                while (isActive) {
-                    val packet = DatagramPacket(buffer, buffer.size)
-                    udpSocket?.receive(packet)
-                    val msg = String(packet.data, 0, packet.length).trim()
-                    if (msg == "PAIR:$currentCode") {
-                        peerIp = packet.address.hostAddress
-                        val reply = "PAIRED_OK".toByteArray()
-                        val replyPacket = DatagramPacket(reply, reply.size, packet.address, packet.port)
-                        udpSocket?.send(replyPacket)
-                        isPaired.value = true
-                        connectionEvent.value = "Success"
+                while (isActive && !udp.isClosed) {
+                    try {
+                        val packet = DatagramPacket(buffer, buffer.size)
+                        udp.receive(packet)
+                        val msg = String(packet.data, 0, packet.length).trim()
+                        if (msg == "PAIR:$currentCode") {
+                            peerIp = packet.address.hostAddress
+                            val reply = "PAIRED_OK".toByteArray()
+                            val replyPacket = DatagramPacket(reply, reply.size, packet.address, packet.port)
+                            udp.send(replyPacket)
+                            isPaired.value = true
+                            connectionEvent.value = "Success"
+                        }
+                    } catch (_: SocketException) {
+                        break
+                    } catch (_: Exception) {
+                        if (!isActive) break
                     }
                 }
             } catch (e: Exception) {
-                if (isActive) connectionEvent.value = "Failed"
+                if (isActive) {
+                    connectionEvent.value = "Receiver port busy, tap New code"
+                }
             }
         }
     }
@@ -100,10 +136,13 @@ object TransferManager {
         isReceiverMode = false
         currentCode = code
         isPaired.value = false
+        peerIp = null
 
         activeJob = scope.launch {
+            var socket: DatagramSocket? = null
             try {
-                val socket = DatagramSocket().apply {
+                delay(100)
+                socket = DatagramSocket().apply {
                     broadcast = true
                     soTimeout = 3500
                 }
@@ -115,11 +154,13 @@ object TransferManager {
                     InetAddress.getByName("192.168.137.1")
                 )
 
-                NetworkInterface.getNetworkInterfaces()?.toList()?.forEach { netIf ->
-                    netIf.interfaceAddresses.forEach { addr ->
-                        addr.broadcast?.let { targets.add(it) }
+                try {
+                    NetworkInterface.getNetworkInterfaces()?.toList()?.forEach { netIf ->
+                        netIf.interfaceAddresses.forEach { addr ->
+                            addr.broadcast?.let { targets.add(it) }
+                        }
                     }
-                }
+                } catch (_: Exception) {}
 
                 for (target in targets.distinct()) {
                     try {
@@ -131,7 +172,6 @@ object TransferManager {
                 val recvPacket = DatagramPacket(recvBuf, recvBuf.size)
                 socket.receive(recvPacket)
                 val response = String(recvPacket.data, 0, recvPacket.length).trim()
-                socket.close()
 
                 if (response == "PAIRED_OK") {
                     peerIp = recvPacket.address.hostAddress
@@ -140,42 +180,45 @@ object TransferManager {
                 } else {
                     connectionEvent.value = "Failed"
                 }
-            } catch (e: Exception) {
-                connectionEvent.value = "Failed"
+            } catch (_: Exception) {
+                if (isActive) connectionEvent.value = "Failed"
+            } finally {
+                try { socket?.close() } catch (_: Exception) {}
             }
         }
     }
 
-    // Moves previously completed/failed files out of main screen when a new batch begins
     fun archiveCompletedFromMainList() {
         val remaining = fileList.value.filter { it.status == "Pending" || it.status == "Transferring" }
         fileList.value = remaining
     }
 
     fun addFilesToSend(context: Context, uris: List<Uri>) {
-        // Archive previous completed batch before adding new files
+        val appContext = context.applicationContext
         archiveCompletedFromMainList()
 
         val current = fileList.value.toMutableList()
         for (uri in uris) {
-            val info = getFileNameAndSize(context, uri)
-            current.add(
-                TransferItem(
-                    id = System.nanoTime().toString(),
-                    name = info.first,
-                    size = info.second,
-                    uri = uri,
-                    progress = 0,
-                    status = "Pending"
+            try {
+                val info = getFileNameAndSize(appContext, uri)
+                current.add(
+                    TransferItem(
+                        id = System.nanoTime().toString(),
+                        name = info.first,
+                        size = info.second,
+                        uri = uri,
+                        progress = 0,
+                        status = "Pending"
+                    )
                 )
-            )
+            } catch (_: Exception) {}
         }
         fileList.value = current
     }
 
     fun startSendingFiles(context: Context) {
+        val appContext = context.applicationContext
         val targetIp = peerIp ?: return
-        // Keep only pending/failed items for this batch; clear previously succeeded ones from view
         val itemsToSend = fileList.value.filter { it.status != "Success" }.toMutableList()
         if (itemsToSend.isEmpty()) return
 
@@ -190,7 +233,6 @@ object TransferManager {
                 val dos = DataOutputStream(BufferedOutputStream(socket.getOutputStream()))
                 val dis = DataInputStream(BufferedInputStream(socket.getInputStream()))
 
-                // Step 1: Send batch metadata & wait for Receiver to Accept once for all files
                 val totalSize = itemsToSend.sumOf { it.size }
                 val previewNames = itemsToSend.take(3).joinToString(", ") { it.name } +
                         if (itemsToSend.size > 3) " +${itemsToSend.size - 3} more" else ""
@@ -209,7 +251,7 @@ object TransferManager {
                 if (decision != "ACCEPTED") {
                     for (i in itemsToSend.indices) {
                         updateItem(i, 0, "Failed")
-                        saveHistoryRecord(context, "Sent - Declined", itemsToSend[i].name)
+                        saveHistoryRecord(appContext, "Sent - Declined", itemsToSend[i].name)
                     }
                     connectionEvent.value = "Receiver declined transfer"
                     isTransferring.value = false
@@ -217,7 +259,6 @@ object TransferManager {
                     return@launch
                 }
 
-                // Step 2: Stream all files sequentially over the accepted session
                 for (i in itemsToSend.indices) {
                     if (!isActive || !isTransferring.value) break
                     val item = itemsToSend[i]
@@ -227,7 +268,8 @@ object TransferManager {
                         dos.writeUTF(item.name)
                         dos.writeLong(item.size)
 
-                        val inputStream = context.contentResolver.openInputStream(item.uri!!)
+                        val fileUri = item.uri ?: throw IOException("Invalid file URI")
+                        val inputStream = appContext.contentResolver.openInputStream(fileUri)
                             ?: throw IOException("Cannot open file")
 
                         val buffer = ByteArray(65536)
@@ -248,15 +290,15 @@ object TransferManager {
                         inputStream.close()
 
                         updateItem(i, 100, "Success")
-                        saveHistoryRecord(context, "Sent - Success", item.name)
+                        saveHistoryRecord(appContext, "Sent - Success", item.name)
                     } catch (e: Exception) {
                         updateItem(i, item.progress, "Failed")
-                        saveHistoryRecord(context, "Sent - Failed", item.name)
+                        saveHistoryRecord(appContext, "Sent - Failed", item.name)
                         throw e
                     }
                 }
-            } catch (e: Exception) {
-                connectionEvent.value = "Transfer Stopped / Failed"
+            } catch (_: Exception) {
+                if (isActive) connectionEvent.value = "Transfer Stopped / Failed"
             } finally {
                 try { socket?.close() } catch (_: Exception) {}
                 isTransferring.value = false
@@ -265,13 +307,15 @@ object TransferManager {
     }
 
     fun respondToIncomingRequest(accept: Boolean) {
-        approvalDeferred?.complete(accept)
+        try {
+            approvalDeferred?.complete(accept)
+        } catch (_: Exception) {}
         incomingRequest.value = null
     }
 
     fun cancelTransfer() {
         isTransferring.value = false
-        activeJob?.cancel()
+        try { activeJob?.cancel() } catch (_: Exception) {}
     }
 
     private suspend fun handleIncomingBatchClient(context: Context, socket: Socket) {
@@ -290,7 +334,6 @@ object TransferManager {
                 val totalSize = dis.readLong()
                 val previewNames = dis.readUTF()
 
-                // Ask user on UI to Accept or Decline once for the whole batch
                 val deferred = CompletableDeferred<Boolean>()
                 approvalDeferred = deferred
                 incomingRequest.value = IncomingBatchRequest(fileCount, totalSize, previewNames)
@@ -303,7 +346,6 @@ object TransferManager {
                     return@withContext
                 }
 
-                // Clear previous completed batch from main list so only current running batch shows
                 archiveCompletedFromMainList()
 
                 dos.writeUTF("ACCEPTED")
@@ -344,7 +386,7 @@ object TransferManager {
                             updateItem(index, 0, "Failed")
                             saveHistoryRecord(context, "Received - Failed", fileName)
                         }
-                    } catch (e: Exception) {
+                    } catch (_: Exception) {
                         updateItem(index, 0, "Failed")
                         saveHistoryRecord(context, "Received - Failed", fileName)
                         break
@@ -417,43 +459,50 @@ object TransferManager {
     private fun getFileNameAndSize(context: Context, uri: Uri): Pair<String, Long> {
         var name = "file_${System.currentTimeMillis()}"
         var size = 0L
-        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
-            if (cursor.moveToFirst()) {
-                if (nameIdx != -1) name = cursor.getString(nameIdx)
-                if (sizeIdx != -1) size = cursor.getLong(sizeIdx)
+        try {
+            context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (cursor.moveToFirst()) {
+                    if (nameIdx != -1) name = cursor.getString(nameIdx) ?: name
+                    if (sizeIdx != -1) size = cursor.getLong(sizeIdx)
+                }
             }
-        }
+        } catch (_: Exception) {}
         return Pair(name, size)
     }
 
     fun saveHistoryRecord(context: Context, status: String, fileName: String) {
-        val prefs = context.getSharedPreferences("wifi_share_prefs", Context.MODE_PRIVATE)
-        val existing = prefs.getString("history_json", "[]") ?: "[]"
-        val arr = try { JSONArray(existing) } catch (_: Exception) { JSONArray() }
+        try {
+            val prefs = context.getSharedPreferences("wifi_share_prefs", Context.MODE_PRIVATE)
+            val existing = prefs.getString("history_json", "[]") ?: "[]"
+            val arr = try { JSONArray(existing) } catch (_: Exception) { JSONArray() }
 
-        val timeStr = SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()).format(Date())
-        val obj = JSONObject().apply {
-            put("id", System.nanoTime().toString())
-            put("status", status)
-            put("name", fileName)
-            put("time", timeStr)
-        }
+            val timeStr = SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()).format(Date())
+            val obj = JSONObject().apply {
+                put("id", System.nanoTime().toString())
+                put("status", status)
+                put("name", fileName)
+                put("time", timeStr)
+            }
 
-        val newArr = JSONArray()
-        newArr.put(obj)
-        for (i in 0 until arr.length()) {
-            newArr.put(arr.getJSONObject(i))
-        }
-        prefs.edit().putString("history_json", newArr.toString()).apply()
+            val newArr = JSONArray()
+            newArr.put(obj)
+            for (i in 0 until arr.length()) {
+                newArr.put(arr.getJSONObject(i))
+            }
+            prefs.edit().putString("history_json", newArr.toString()).apply()
+        } catch (_: Exception) {}
     }
 
     fun stopAll() {
-        activeJob?.cancel()
-        approvalDeferred?.cancel()
+        try { activeJob?.cancel() } catch (_: Exception) {}
+        try { approvalDeferred?.cancel() } catch (_: Exception) {}
+        approvalDeferred = null
         try { serverSocket?.close() } catch (_: Exception) {}
+        serverSocket = null
         try { udpSocket?.close() } catch (_: Exception) {}
+        udpSocket = null
         isTransferring.value = false
     }
 }
