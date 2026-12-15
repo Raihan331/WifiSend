@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.text.format.Formatter
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
@@ -39,6 +40,7 @@ class MainActivity : AppCompatActivity() {
 
     private var currentMode = "NONE" // SEND or RECEIVE
     private var isAuthenticated = false
+    private var approvalDialog: AlertDialog? = null
 
     private val filePickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
@@ -71,7 +73,6 @@ class MainActivity : AppCompatActivity() {
         rvFileList.layoutManager = LinearLayoutManager(this)
         rvFileList.adapter = adapter
 
-        // Start Background Service so transfer continues if user exits app
         ContextCompat.startForegroundService(this, Intent(this, TransferService::class.java))
 
         // Main 3 Buttons
@@ -90,6 +91,11 @@ class MainActivity : AppCompatActivity() {
 
         findViewById<Button>(R.id.btnSettings).setOnClickListener {
             startActivity(Intent(this, SettingsActivity::class.java))
+        }
+
+        // Transfer History Button below New code
+        findViewById<Button>(R.id.btnTransferHistory).setOnClickListener {
+            startActivity(Intent(this, HistoryActivity::class.java))
         }
 
         // Transparent Help Button
@@ -131,7 +137,8 @@ class MainActivity : AppCompatActivity() {
             if (TransferManager.isTransferring.value) {
                 TransferManager.cancelTransfer()
             } else {
-                if (TransferManager.fileList.value.isEmpty()) {
+                val hasPending = TransferManager.fileList.value.any { it.status != "Success" }
+                if (!hasPending) {
                     filePickerLauncher.launch(arrayOf("*/*"))
                 } else {
                     TransferManager.startSendingFiles(this)
@@ -207,6 +214,31 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             TransferManager.fileList.collect { items ->
                 adapter.submitList(items)
+            }
+        }
+
+        // Show Accept / Decline prompt on Receiver when Sender starts a transfer batch
+        lifecycleScope.launch {
+            TransferManager.incomingRequest.collect { req ->
+                if (req != null) {
+                    approvalDialog?.dismiss()
+                    val formattedSize = Formatter.formatShortFileSize(this@MainActivity, req.totalSizeBytes)
+                    approvalDialog = AlertDialog.Builder(this@MainActivity)
+                        .setTitle("Incoming File Request")
+                        .setMessage(
+                            "Sender wants to send ${req.fileCount} file(s) ($formattedSize):\n\n" +
+                            "${req.fileNamesPreview}\n\n" +
+                            "Do you want to accept?"
+                        )
+                        .setCancelable(false)
+                        .setPositiveButton("Accept") { _, _ ->
+                            TransferManager.respondToIncomingRequest(true)
+                        }
+                        .setNegativeButton("Decline") { _, _ ->
+                            TransferManager.respondToIncomingRequest(false)
+                        }
+                        .show()
+                }
             }
         }
     }
@@ -320,6 +352,7 @@ class MainActivity : AppCompatActivity() {
             holder.pb.progress = item.progress
             holder.tvStatus.text = when (item.status) {
                 "Pending" -> "Pending (0%)"
+                "Waiting Approval" -> "Waiting for Receiver Approval..."
                 "Transferring" -> "Transferring (${item.progress}%)"
                 "Success" -> "Success (100%)"
                 "Failed" -> "Failed (${item.progress}%)"
