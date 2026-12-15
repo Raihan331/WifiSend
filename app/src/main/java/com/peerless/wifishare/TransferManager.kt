@@ -37,6 +37,7 @@ data class IncomingBatchRequest(
 object TransferManager {
     const val UDP_PORT = 45678
     const val TCP_PORT = 45679
+    const val MCAST_GRP = "239.255.255.250"
     const val DEFAULT_FOLDER_NAME = "WifiSend Received"
 
     val fileList = MutableStateFlow<List<TransferItem>>(emptyList())
@@ -72,6 +73,54 @@ object TransferManager {
         return String(bytes, StandardCharsets.UTF_8)
     }
 
+    private fun getAllBroadcastTargets(): List<InetAddress> {
+        val targets = mutableSetOf<InetAddress>()
+        for (ipStr in listOf(
+            "255.255.255.255", MCAST_GRP,
+            "192.168.43.1", "192.168.43.255",
+            "192.168.137.1", "192.168.137.255",
+            "192.168.1.255", "192.168.0.255"
+        )) {
+            try { targets.add(InetAddress.getByName(ipStr)) } catch (_: Exception) {}
+        }
+
+        try {
+            NetworkInterface.getNetworkInterfaces()?.toList()?.forEach { netIf ->
+                if (netIf.isUp && !netIf.isLoopback) {
+                    netIf.interfaceAddresses.forEach { addr ->
+                        addr.broadcast?.let { targets.add(it) }
+                        val host = addr.address?.hostAddress
+                        if (host != null && host.contains(".")) {
+                            val parts = host.split(".")
+                            if (parts.size == 4) {
+                                try {
+                                    targets.add(InetAddress.getByName("${parts[0]}.${parts[1]}.${parts[2]}.255"))
+                                } catch (_: Exception) {}
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+        return targets.toList()
+    }
+
+    private fun createDiscoverySocket(bindFixedPort: Boolean): DatagramSocket {
+        val mcast = MulticastSocket(null).apply {
+            reuseAddress = true
+            broadcast = true
+            try {
+                bind(InetSocketAddress(if (bindFixedPort) UDP_PORT else 0))
+            } catch (_: Exception) {
+                bind(InetSocketAddress(0))
+            }
+            try {
+                joinGroup(InetAddress.getByName(MCAST_GRP))
+            } catch (_: Exception) {}
+        }
+        return mcast
+    }
+
     fun resetForModeSwitch() {
         stopAll()
         peerIp = null
@@ -93,10 +142,7 @@ object TransferManager {
             try {
                 delay(150)
 
-                val udp = DatagramSocket(null).apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress(UDP_PORT))
-                }
+                val udp = createDiscoverySocket(true)
                 udpSocket = udp
 
                 val tcp = ServerSocket().apply {
@@ -109,12 +155,28 @@ object TransferManager {
                     while (isActive && !tcp.isClosed) {
                         try {
                             val client = tcp.accept()
+                            if (!isPaired.value) {
+                                peerIp = client.inetAddress.hostAddress
+                                isPaired.value = true
+                            }
                             handleIncomingBatchClient(appContext, client)
                         } catch (_: SocketException) {
                             break
                         } catch (_: Exception) {
                             if (!isActive) break
                         }
+                    }
+                }
+
+                launch {
+                    val beaconData = "BEACON:$code".toByteArray(StandardCharsets.UTF_8)
+                    while (isActive && !udp.isClosed && !isPaired.value) {
+                        for (target in getAllBroadcastTargets()) {
+                            try {
+                                udp.send(DatagramPacket(beaconData, beaconData.size, target, UDP_PORT))
+                            } catch (_: Exception) {}
+                        }
+                        delay(900)
                     }
                 }
 
@@ -129,8 +191,10 @@ object TransferManager {
                             val reply = "PAIRED_OK".toByteArray(StandardCharsets.UTF_8)
                             val replyPacket = DatagramPacket(reply, reply.size, packet.address, packet.port)
                             udp.send(replyPacket)
-                            isPaired.value = true
-                            connectionEvent.value = "Success"
+                            if (!isPaired.value) {
+                                isPaired.value = true
+                                connectionEvent.value = "Success"
+                            }
                         }
                     } catch (_: SocketException) {
                         break
@@ -157,39 +221,39 @@ object TransferManager {
             var socket: DatagramSocket? = null
             try {
                 delay(100)
-                socket = DatagramSocket().apply {
-                    broadcast = true
-                    soTimeout = 3500
+                socket = createDiscoverySocket(true).apply {
+                    soTimeout = 700
                 }
                 val message = "PAIR:$code".toByteArray(StandardCharsets.UTF_8)
+                val deadline = System.currentTimeMillis() + 5000L
+                var foundIp: String? = null
 
-                val targets = mutableListOf(
-                    InetAddress.getByName("255.255.255.255"),
-                    InetAddress.getByName("192.168.43.1"),
-                    InetAddress.getByName("192.168.137.1")
-                )
-
-                try {
-                    NetworkInterface.getNetworkInterfaces()?.toList()?.forEach { netIf ->
-                        netIf.interfaceAddresses.forEach { addr ->
-                            addr.broadcast?.let { targets.add(it) }
-                        }
+                while (isActive && System.currentTimeMillis() < deadline && foundIp == null) {
+                    for (target in getAllBroadcastTargets()) {
+                        try {
+                            socket.send(DatagramPacket(message, message.size, target, UDP_PORT))
+                        } catch (_: Exception) {}
                     }
-                } catch (_: Exception) {}
 
-                for (target in targets.distinct()) {
                     try {
-                        socket.send(DatagramPacket(message, message.size, target, UDP_PORT))
-                    } catch (_: Exception) {}
+                        val recvBuf = ByteArray(1024)
+                        val recvPacket = DatagramPacket(recvBuf, recvBuf.size)
+                        socket.receive(recvPacket)
+                        val response = String(recvPacket.data, 0, recvPacket.length, StandardCharsets.UTF_8).trim()
+                        if (response == "PAIRED_OK" || response == "BEACON:$code") {
+                            foundIp = recvPacket.address.hostAddress
+                            try {
+                                socket.send(DatagramPacket(message, message.size, recvPacket.address, UDP_PORT))
+                            } catch (_: Exception) {}
+                        }
+                    } catch (_: SocketTimeoutException) {
+                    } catch (_: Exception) {
+                        break
+                    }
                 }
 
-                val recvBuf = ByteArray(1024)
-                val recvPacket = DatagramPacket(recvBuf, recvBuf.size)
-                socket.receive(recvPacket)
-                val response = String(recvPacket.data, 0, recvPacket.length, StandardCharsets.UTF_8).trim()
-
-                if (response == "PAIRED_OK") {
-                    peerIp = recvPacket.address.hostAddress
+                if (foundIp != null) {
+                    peerIp = foundIp
                     isPaired.value = true
                     connectionEvent.value = "Success"
                 } else {
@@ -231,6 +295,35 @@ object TransferManager {
         fileList.value = current
     }
 
+    private suspend fun establishOutgoingOrReverseSocket(targetIp: String): Socket {
+        // 1. Try direct TCP connect to Receiver
+        try {
+            val direct = Socket()
+            direct.connect(InetSocketAddress(targetIp, TCP_PORT), 3500)
+            return direct
+        } catch (_: Exception) {}
+
+        // 2. Fallback: Ask PC Receiver via UDP to connect outbound to Phone's TCP port (bypasses Public Firewall)
+        val tempServer = ServerSocket().apply {
+            reuseAddress = true
+            soTimeout = 7000
+            bind(InetSocketAddress(TCP_PORT))
+        }
+        try {
+            val udp = DatagramSocket()
+            val pullCmd = "PULL_TRANSFER:$currentCode".toByteArray(StandardCharsets.UTF_8)
+            val dest = InetAddress.getByName(targetIp)
+            repeat(3) {
+                udp.send(DatagramPacket(pullCmd, pullCmd.size, dest, UDP_PORT))
+                delay(200)
+            }
+            udp.close()
+            return tempServer.accept()
+        } finally {
+            try { tempServer.close() } catch (_: Exception) {}
+        }
+    }
+
     fun startSendingFiles(context: Context) {
         val appContext = context.applicationContext
         val targetIp = peerIp ?: return
@@ -243,8 +336,7 @@ object TransferManager {
         activeJob = scope.launch {
             var socket: Socket? = null
             try {
-                socket = Socket()
-                socket.connect(InetSocketAddress(targetIp, TCP_PORT), 6000)
+                socket = establishOutgoingOrReverseSocket(targetIp)
                 val dos = DataOutputStream(BufferedOutputStream(socket.getOutputStream()))
                 val dis = DataInputStream(BufferedInputStream(socket.getInputStream()))
 
