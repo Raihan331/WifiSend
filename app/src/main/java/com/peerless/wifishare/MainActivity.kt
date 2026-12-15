@@ -18,7 +18,9 @@ import androidx.appcompat.app.AppCompatDelegate
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import kotlinx.coroutines.launch
@@ -73,15 +75,27 @@ class MainActivity : AppCompatActivity() {
         rvFileList.layoutManager = LinearLayoutManager(this)
         rvFileList.adapter = adapter
 
-        ContextCompat.startForegroundService(this, Intent(this, TransferService::class.java))
+        try {
+            ContextCompat.startForegroundService(this, Intent(this, TransferService::class.java))
+        } catch (_: Exception) {}
 
-        // Main 3 Buttons
+        // Send Button
         findViewById<Button>(R.id.btnSend).setOnClickListener {
+            if (currentMode != "SEND") {
+                safeDismissDialog()
+                TransferManager.resetForModeSwitch()
+                etReceiverCode.setText("")
+            }
             currentMode = "SEND"
             refreshUIState()
         }
 
+        // Receive Button
         findViewById<Button>(R.id.btnReceive).setOnClickListener {
+            if (currentMode != "RECEIVE") {
+                safeDismissDialog()
+                TransferManager.resetForModeSwitch()
+            }
             currentMode = "RECEIVE"
             refreshUIState()
             if (isWifiOrHotspotReady()) {
@@ -89,11 +103,12 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        // Setting Button
         findViewById<Button>(R.id.btnSettings).setOnClickListener {
             startActivity(Intent(this, SettingsActivity::class.java))
         }
 
-        // Transfer History Button below New code
+        // Transfer History Button
         findViewById<Button>(R.id.btnTransferHistory).setOnClickListener {
             startActivity(Intent(this, HistoryActivity::class.java))
         }
@@ -114,7 +129,11 @@ class MainActivity : AppCompatActivity() {
 
         // New Code Button
         btnNewCode.setOnClickListener {
-            generateAndStartReceiver()
+            if (isWifiOrHotspotReady()) {
+                generateAndStartReceiver()
+            } else {
+                refreshUIState()
+            }
         }
 
         // Connect Button
@@ -181,63 +200,82 @@ class MainActivity : AppCompatActivity() {
         refreshUIState()
     }
 
+    override fun onDestroy() {
+        safeDismissDialog()
+        super.onDestroy()
+    }
+
+    private fun safeDismissDialog() {
+        try {
+            if (approvalDialog?.isShowing == true) {
+                approvalDialog?.dismiss()
+            }
+        } catch (_: Exception) {}
+        approvalDialog = null
+    }
+
     private fun observeStates() {
         lifecycleScope.launch {
-            TransferManager.connectionEvent.collect { event ->
-                if (event != null) {
-                    Toast.makeText(this@MainActivity, event, Toast.LENGTH_SHORT).show()
-                    TransferManager.connectionEvent.value = null
-                }
-            }
-        }
-
-        lifecycleScope.launch {
-            TransferManager.isPaired.collect { paired ->
-                if (paired) {
-                    btnNewCode.isEnabled = false
-                    btnNewCode.alpha = 0.5f
-                    llTransferControls.visibility = View.VISIBLE
-                } else {
-                    btnNewCode.isEnabled = true
-                    btnNewCode.alpha = 1.0f
-                    llTransferControls.visibility = View.GONE
-                }
-            }
-        }
-
-        lifecycleScope.launch {
-            TransferManager.isTransferring.collect { transferring ->
-                btnStartTransfer.text = if (transferring) "Cancel Transferring" else "Start Transferring"
-            }
-        }
-
-        lifecycleScope.launch {
-            TransferManager.fileList.collect { items ->
-                adapter.submitList(items)
-            }
-        }
-
-        // Show Accept / Decline prompt on Receiver when Sender starts a transfer batch
-        lifecycleScope.launch {
-            TransferManager.incomingRequest.collect { req ->
-                if (req != null) {
-                    approvalDialog?.dismiss()
-                    val formattedSize = Formatter.formatShortFileSize(this@MainActivity, req.totalSizeBytes)
-                    approvalDialog = AlertDialog.Builder(this@MainActivity)
-                        .setTitle("Incoming File Request")
-                        .setMessage(
-                            "Sender wants to send ${req.fileCount} file(s) ($formattedSize):\n\n" +
-                            "${req.fileNamesPreview}\n\n" +
-                            "Do you want to accept?"
-                        )
-                        .setCancelable(false)
-                        .setPositiveButton("Accept") { _, _ ->
-                            TransferManager.respondToIncomingRequest(true)
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                launch {
+                    TransferManager.connectionEvent.collect { event ->
+                        if (event != null) {
+                            Toast.makeText(this@MainActivity, event, Toast.LENGTH_SHORT).show()
+                            TransferManager.connectionEvent.value = null
                         }
-                        .setNegativeButton("Decline") { _, _ ->
-                            TransferManager.respondToIncomingRequest(false)
+                    }
+                }
+
+                launch {
+                    TransferManager.isPaired.collect { paired ->
+                        if (paired) {
+                            btnNewCode.isEnabled = false
+                            btnNewCode.alpha = 0.5f
+                            llTransferControls.visibility = View.VISIBLE
+                        } else {
+                            btnNewCode.isEnabled = true
+                            btnNewCode.alpha = 1.0f
+                            llTransferControls.visibility = View.GONE
                         }
-                        .show()
+                    }
+                }
+
+                launch {
+                    TransferManager.isTransferring.collect { transferring ->
+                        btnStartTransfer.text = if (transferring) "Cancel Transferring" else "Start Transferring"
+                    }
+                }
+
+                launch {
+                    TransferManager.fileList.collect { items ->
+                        adapter.submitList(items.toList())
+                    }
+                }
+
+                launch {
+                    TransferManager.incomingRequest.collect { req ->
+                        if (req != null && !isFinishing && !isDestroyed) {
+                            safeDismissDialog()
+                            val formattedSize = Formatter.formatShortFileSize(this@MainActivity, req.totalSizeBytes)
+                            approvalDialog = AlertDialog.Builder(this@MainActivity)
+                                .setTitle("Incoming File Request")
+                                .setMessage(
+                                    "Sender wants to send ${req.fileCount} file(s) ($formattedSize):\n\n" +
+                                    "${req.fileNamesPreview}\n\n" +
+                                    "Do you want to accept?"
+                                )
+                                .setCancelable(false)
+                                .setPositiveButton("Accept") { _, _ ->
+                                    TransferManager.respondToIncomingRequest(true)
+                                }
+                                .setNegativeButton("Decline") { _, _ ->
+                                    TransferManager.respondToIncomingRequest(false)
+                                }
+                                .show()
+                        } else if (req == null) {
+                            safeDismissDialog()
+                        }
+                    }
                 }
             }
         }
