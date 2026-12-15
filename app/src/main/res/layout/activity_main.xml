@@ -11,7 +11,7 @@
         android:layout_height="wrap_content"
         android:layout_centerHorizontal="true"
         android:layout_marginTop="4dp"
-        android:text="Wifi Share"
+        android:text="WifiShare"
         android:textColor="@color/sky_blue"
         android:textSize="24sp"
         android:textStyle="bold" />
@@ -55,7 +55,7 @@
             android:layout_height="50dp"
             android:layout_marginStart="6dp"
             android:layout_weight="1"
-            :backgroundTint="@color/sky_blue"
+            android:backgroundTint="@color/sky_blue"
             android:text="Setting"
             android:textColor="@color/white"
             android:textStyle="bold" />
@@ -218,7 +218,7 @@
         </LinearLayout>
     </FrameLayout>
 
-    <!-- Active / Current Batch File List (Shows right below New code / Send controls) -->
+    <!-- Active / Current Batch File List -->
     <androidx.recyclerview.widget.RecyclerView
         android:id="@+id/rvFileList"
         android:layout_width="match_parent"
