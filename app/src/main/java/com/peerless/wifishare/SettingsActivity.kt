@@ -7,6 +7,7 @@ import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.app.AppCompatDelegate
+import org.json.JSONArray
 
 class SettingsActivity : AppCompatActivity() {
 
@@ -62,15 +63,28 @@ class SettingsActivity : AppCompatActivity() {
         }
 
         findViewById<Button>(R.id.btnClearHistory).setOnClickListener {
-            prefs.edit().remove("history").apply()
+            prefs.edit().remove("history_json").remove("history").apply()
             loadHistory()
             Toast.makeText(this, "History Cleared", Toast.LENGTH_SHORT).show()
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        loadHistory()
+    }
+
     private fun loadHistory() {
         val prefs = getSharedPreferences("wifi_share_prefs", Context.MODE_PRIVATE)
-        val history = prefs.getString("history", "") ?: ""
-        tvHistoryList.text = if (history.isEmpty()) "No transfer history yet." else history
+        val jsonStr = prefs.getString("history_json", "[]") ?: "[]"
+        val sb = StringBuilder()
+        try {
+            val arr = JSONArray(jsonStr)
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                sb.append("${obj.optString("status")}: ${obj.optString("name")} (${obj.optString("time")})\n\n")
+            }
+        } catch (_: Exception) {}
+        tvHistoryList.text = if (sb.isEmpty()) "No transfer history yet." else sb.toString().trim()
     }
 }
