@@ -10,7 +10,7 @@ class TransferService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         createNotificationChannel()
         val notification = NotificationCompat.Builder(this, "wifi_share_channel")
-            .setContentTitle("WifiShare")
+            .setContentTitle("WifiSend")
             .setContentText("File transfer running in background...")
             .setSmallIcon(R.drawable.app_icon)
             .setOngoing(true)
@@ -24,7 +24,7 @@ class TransferService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 "wifi_share_channel",
-                "WifiShare Background Transfer",
+                "WifiSend Background Transfer",
                 NotificationManager.IMPORTANCE_LOW
             )
             getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
