@@ -56,18 +56,19 @@ object TransferManager {
     private var activeJob: Job? = null
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
-    // Standard UTF-8 String helpers (100% compatible with Bangla, Emoji & Python)
-    private fun DataOutputStream.writeStringUtf8(str: String) {
+    private fun writeStringUtf8(dos: DataOutputStream, str: String) {
         val bytes = str.toByteArray(StandardCharsets.UTF_8)
-        writeInt(bytes.size)
-        write(bytes)
+        dos.writeInt(bytes.size)
+        dos.write(bytes)
     }
 
-    private fun DataInputStream.readStringUtf8(): String {
-        val len = readInt()
-        if (len < 0 || len > 10_000_000) throw IOException("Invalid string length: $len")
+    private fun readStringUtf8(dis: DataInputStream): String {
+        val len = dis.readInt()
+        if (len < 0 || len > 10_000_000) {
+            throw IOException("Invalid string length: $len")
+        }
         val bytes = ByteArray(len)
-        readFully(bytes)
+        dis.readFully(bytes)
         return String(bytes, StandardCharsets.UTF_8)
     }
 
@@ -137,7 +138,7 @@ object TransferManager {
                         if (!isActive) break
                     }
                 }
-            } catch (e: Exception) {
+            } catch (_: Exception) {
                 if (isActive) {
                     connectionEvent.value = "Receiver port busy, tap New code"
                 }
@@ -251,17 +252,17 @@ object TransferManager {
                 val previewNames = itemsToSend.take(3).joinToString(", ") { it.name } +
                         if (itemsToSend.size > 3) " +${itemsToSend.size - 3} more" else ""
 
-                dos.writeStringUtf8("BATCH_REQUEST")
+                writeStringUtf8(dos, "BATCH_REQUEST")
                 dos.writeInt(itemsToSend.size)
                 dos.writeLong(totalSize)
-                dos.writeStringUtf8(previewNames)
+                writeStringUtf8(dos, previewNames)
                 dos.flush()
 
                 for (i in itemsToSend.indices) {
                     updateItem(i, 0, "Waiting Approval")
                 }
 
-                val decision = dis.readStringUtf8()
+                val decision = readStringUtf8(dis)
                 if (decision != "ACCEPTED") {
                     for (i in itemsToSend.indices) {
                         updateItem(i, 0, "Failed")
@@ -280,10 +281,9 @@ object TransferManager {
 
                     try {
                         val fileUri = item.uri ?: throw IOException("Invalid file URI")
-                        // Re-verify exact file size from descriptor before streaming
                         val exactSize = resolveExactFileSize(appContext, fileUri, item.size)
 
-                        dos.writeStringUtf8(item.name)
+                        writeStringUtf8(dos, item.name)
                         dos.writeLong(exactSize)
                         dos.flush()
 
@@ -305,19 +305,17 @@ object TransferManager {
                             updateItem(i, pct, "Transferring")
                         }
 
-                        // Pad remaining bytes if provider reported slightly larger size
+                        val zeroBuf = ByteArray(65536)
                         while (bytesSent < exactSize) {
-                            val pad = minOf(buffer.size.toLong(), exactSize - bytesSent).toInt()
-                            buffer.fill(0, 0, pad)
-                            dos.write(buffer, 0, pad)
+                            val pad = minOf(zeroBuf.size.toLong(), exactSize - bytesSent).toInt()
+                            dos.write(zeroBuf, 0, pad)
                             bytesSent += pad
                         }
 
                         dos.flush()
                         inputStream.close()
 
-                        // Wait for Receiver acknowledgment before marking 100% Success
-                        val ack = dis.readStringUtf8()
+                        val ack = readStringUtf8(dis)
                         if (ack == "FILE_OK") {
                             updateItem(i, 100, "Success")
                             saveHistoryRecord(appContext, "Sent - Success", item.name)
@@ -358,7 +356,7 @@ object TransferManager {
                 val dis = DataInputStream(BufferedInputStream(socket.getInputStream()))
                 val dos = DataOutputStream(BufferedOutputStream(socket.getOutputStream()))
 
-                val header = dis.readStringUtf8()
+                val header = readStringUtf8(dis)
                 if (header != "BATCH_REQUEST") {
                     socket.close()
                     return@withContext
@@ -366,7 +364,7 @@ object TransferManager {
 
                 val fileCount = dis.readInt()
                 val totalSize = dis.readLong()
-                val previewNames = dis.readStringUtf8()
+                val previewNames = readStringUtf8(dis)
 
                 val deferred = CompletableDeferred<Boolean>()
                 approvalDeferred = deferred
@@ -374,7 +372,7 @@ object TransferManager {
 
                 val accepted = deferred.await()
                 if (!accepted) {
-                    dos.writeStringUtf8("DECLINED")
+                    writeStringUtf8(dos, "DECLINED")
                     dos.flush()
                     socket.close()
                     return@withContext
@@ -382,12 +380,12 @@ object TransferManager {
 
                 archiveCompletedFromMainList()
 
-                dos.writeStringUtf8("ACCEPTED")
+                writeStringUtf8(dos, "ACCEPTED")
                 dos.flush()
                 isTransferring.value = true
 
                 for (f in 0 until fileCount) {
-                    val fileName = dis.readStringUtf8()
+                    val fileName = readStringUtf8(dis)
                     val fileSize = dis.readLong()
 
                     val list = fileList.value.toMutableList()
@@ -414,19 +412,19 @@ object TransferManager {
                         outStream.close()
 
                         if (totalRead == fileSize) {
-                            dos.writeStringUtf8("FILE_OK")
+                            writeStringUtf8(dos, "FILE_OK")
                             dos.flush()
                             updateItem(index, 100, "Success")
                             saveHistoryRecord(context, "Received - Success", fileName)
                         } else {
-                            dos.writeStringUtf8("FILE_ERR")
+                            writeStringUtf8(dos, "FILE_ERR")
                             dos.flush()
                             updateItem(index, 0, "Failed")
                             saveHistoryRecord(context, "Received - Failed", fileName)
                         }
                     } catch (_: Exception) {
                         try {
-                            dos.writeStringUtf8("FILE_ERR")
+                            writeStringUtf8(dos, "FILE_ERR")
                             dos.flush()
                         } catch (_: Exception) {}
                         updateItem(index, 0, "Failed")
