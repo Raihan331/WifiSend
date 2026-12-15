@@ -3,13 +3,17 @@ package com.peerless.wifishare
 import android.Manifest
 import android.content.Context
 import android.content.Intent
-import android.net.*
-import android.os.*
-import android.provider.Settings
-import android.view.*
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
 import android.widget.*
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.*
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AppCompatDelegate
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
@@ -146,6 +150,7 @@ class MainActivity : AppCompatActivity() {
     private fun handleIncomingShareIntent(intent: Intent?) {
         when (intent?.action) {
             Intent.ACTION_SEND -> {
+                @Suppress("DEPRECATION")
                 val uri = intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
                 if (uri != null) {
                     TransferManager.addFilesToSend(this, listOf(uri))
@@ -153,6 +158,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             Intent.ACTION_SEND_MULTIPLE -> {
+                @Suppress("DEPRECATION")
                 val uris = intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
                 if (!uris.isNullOrEmpty()) {
                     TransferManager.addFilesToSend(this, uris)
@@ -181,11 +187,8 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             TransferManager.isPaired.collect { paired ->
                 if (paired) {
-                    // Deactivate New code button after pairing
                     btnNewCode.isEnabled = false
                     btnNewCode.alpha = 0.5f
-
-                    // Show Start Transferring controls for Sender
                     llTransferControls.visibility = View.VISIBLE
                 } else {
                     btnNewCode.isEnabled = true
@@ -233,7 +236,6 @@ class MainActivity : AppCompatActivity() {
         TransferManager.startReceiver(this, code)
     }
 
-    // Checks if connected to Wi-Fi OR acting as a Hotspot without requiring Location/Bluetooth
     private fun isWifiOrHotspotReady(): Boolean {
         try {
             val interfaces = NetworkInterface.getNetworkInterfaces() ?: return false
@@ -253,16 +255,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun checkStorageAndPermissions() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            if (!Environment.isExternalStorageManager()) {
-                try {
-                    val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
-                    intent.data = Uri.parse("package:$packageName")
-                    startActivity(intent)
-                } catch (_: Exception) {}
-            }
-        } else {
-            requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE, Manifest.permission.READ_EXTERNAL_STORAGE), 10)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            requestPermissions(
+                arrayOf(
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE,
+                    Manifest.permission.READ_EXTERNAL_STORAGE
+                ), 10
+            )
         }
     }
 
