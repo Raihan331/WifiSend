@@ -499,8 +499,8 @@ object TransferManager {
     private fun resolveExactFileSize(context: Context, uri: Uri, fallbackSize: Long): Long {
         if (fallbackSize > 0L) return fallbackSize
         try {
-            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
-                if (afd.length > 0L) return afd.length
+            context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                if (pfd.statSize > 0L) return pfd.statSize
             }
         } catch (_: Exception) {}
         try {
