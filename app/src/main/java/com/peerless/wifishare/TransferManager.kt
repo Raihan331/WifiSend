@@ -14,6 +14,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.*
 import java.net.*
+import java.nio.charset.StandardCharsets
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -54,6 +55,21 @@ object TransferManager {
     private var udpSocket: DatagramSocket? = null
     private var activeJob: Job? = null
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+
+    // Standard UTF-8 String helpers (100% compatible with Bangla, Emoji & Python)
+    private fun DataOutputStream.writeStringUtf8(str: String) {
+        val bytes = str.toByteArray(StandardCharsets.UTF_8)
+        writeInt(bytes.size)
+        write(bytes)
+    }
+
+    private fun DataInputStream.readStringUtf8(): String {
+        val len = readInt()
+        if (len < 0 || len > 10_000_000) throw IOException("Invalid string length: $len")
+        val bytes = ByteArray(len)
+        readFully(bytes)
+        return String(bytes, StandardCharsets.UTF_8)
+    }
 
     fun resetForModeSwitch() {
         stopAll()
@@ -106,10 +122,10 @@ object TransferManager {
                     try {
                         val packet = DatagramPacket(buffer, buffer.size)
                         udp.receive(packet)
-                        val msg = String(packet.data, 0, packet.length).trim()
+                        val msg = String(packet.data, 0, packet.length, StandardCharsets.UTF_8).trim()
                         if (msg == "PAIR:$currentCode") {
                             peerIp = packet.address.hostAddress
-                            val reply = "PAIRED_OK".toByteArray()
+                            val reply = "PAIRED_OK".toByteArray(StandardCharsets.UTF_8)
                             val replyPacket = DatagramPacket(reply, reply.size, packet.address, packet.port)
                             udp.send(replyPacket)
                             isPaired.value = true
@@ -144,7 +160,7 @@ object TransferManager {
                     broadcast = true
                     soTimeout = 3500
                 }
-                val message = "PAIR:$code".toByteArray()
+                val message = "PAIR:$code".toByteArray(StandardCharsets.UTF_8)
 
                 val targets = mutableListOf(
                     InetAddress.getByName("255.255.255.255"),
@@ -169,7 +185,7 @@ object TransferManager {
                 val recvBuf = ByteArray(1024)
                 val recvPacket = DatagramPacket(recvBuf, recvBuf.size)
                 socket.receive(recvPacket)
-                val response = String(recvPacket.data, 0, recvPacket.length).trim()
+                val response = String(recvPacket.data, 0, recvPacket.length, StandardCharsets.UTF_8).trim()
 
                 if (response == "PAIRED_OK") {
                     peerIp = recvPacket.address.hostAddress
@@ -235,17 +251,17 @@ object TransferManager {
                 val previewNames = itemsToSend.take(3).joinToString(", ") { it.name } +
                         if (itemsToSend.size > 3) " +${itemsToSend.size - 3} more" else ""
 
-                dos.writeUTF("BATCH_REQUEST")
+                dos.writeStringUtf8("BATCH_REQUEST")
                 dos.writeInt(itemsToSend.size)
                 dos.writeLong(totalSize)
-                dos.writeUTF(previewNames)
+                dos.writeStringUtf8(previewNames)
                 dos.flush()
 
                 for (i in itemsToSend.indices) {
                     updateItem(i, 0, "Waiting Approval")
                 }
 
-                val decision = dis.readUTF()
+                val decision = dis.readStringUtf8()
                 if (decision != "ACCEPTED") {
                     for (i in itemsToSend.indices) {
                         updateItem(i, 0, "Failed")
@@ -263,10 +279,14 @@ object TransferManager {
                     updateItem(i, 0, "Transferring")
 
                     try {
-                        dos.writeUTF(item.name)
-                        dos.writeLong(item.size)
-
                         val fileUri = item.uri ?: throw IOException("Invalid file URI")
+                        // Re-verify exact file size from descriptor before streaming
+                        val exactSize = resolveExactFileSize(appContext, fileUri, item.size)
+
+                        dos.writeStringUtf8(item.name)
+                        dos.writeLong(exactSize)
+                        dos.flush()
+
                         val inputStream = appContext.contentResolver.openInputStream(fileUri)
                             ?: throw IOException("Cannot open file")
 
@@ -274,21 +294,37 @@ object TransferManager {
                         var bytesSent = 0L
                         var read: Int
 
-                        while (inputStream.read(buffer).also { read = it } != -1) {
+                        while (bytesSent < exactSize && inputStream.read(buffer).also { read = it } != -1) {
                             if (!isActive || !isTransferring.value) {
                                 throw CancellationException("Transfer cancelled")
                             }
-                            dos.write(buffer, 0, read)
-                            bytesSent += read
-                            val pct = if (item.size > 0) ((bytesSent * 100) / item.size).toInt() else 100
+                            val toWrite = minOf(read.toLong(), exactSize - bytesSent).toInt()
+                            dos.write(buffer, 0, toWrite)
+                            bytesSent += toWrite
+                            val pct = if (exactSize > 0) ((bytesSent * 99) / exactSize).toInt() else 99
                             updateItem(i, pct, "Transferring")
+                        }
+
+                        // Pad remaining bytes if provider reported slightly larger size
+                        while (bytesSent < exactSize) {
+                            val pad = minOf(buffer.size.toLong(), exactSize - bytesSent).toInt()
+                            buffer.fill(0, 0, pad)
+                            dos.write(buffer, 0, pad)
+                            bytesSent += pad
                         }
 
                         dos.flush()
                         inputStream.close()
 
-                        updateItem(i, 100, "Success")
-                        saveHistoryRecord(appContext, "Sent - Success", item.name)
+                        // Wait for Receiver acknowledgment before marking 100% Success
+                        val ack = dis.readStringUtf8()
+                        if (ack == "FILE_OK") {
+                            updateItem(i, 100, "Success")
+                            saveHistoryRecord(appContext, "Sent - Success", item.name)
+                        } else {
+                            updateItem(i, item.progress, "Failed")
+                            saveHistoryRecord(appContext, "Sent - Failed", item.name)
+                        }
                     } catch (e: Exception) {
                         updateItem(i, item.progress, "Failed")
                         saveHistoryRecord(appContext, "Sent - Failed", item.name)
@@ -322,7 +358,7 @@ object TransferManager {
                 val dis = DataInputStream(BufferedInputStream(socket.getInputStream()))
                 val dos = DataOutputStream(BufferedOutputStream(socket.getOutputStream()))
 
-                val header = dis.readUTF()
+                val header = dis.readStringUtf8()
                 if (header != "BATCH_REQUEST") {
                     socket.close()
                     return@withContext
@@ -330,7 +366,7 @@ object TransferManager {
 
                 val fileCount = dis.readInt()
                 val totalSize = dis.readLong()
-                val previewNames = dis.readUTF()
+                val previewNames = dis.readStringUtf8()
 
                 val deferred = CompletableDeferred<Boolean>()
                 approvalDeferred = deferred
@@ -338,7 +374,7 @@ object TransferManager {
 
                 val accepted = deferred.await()
                 if (!accepted) {
-                    dos.writeUTF("DECLINED")
+                    dos.writeStringUtf8("DECLINED")
                     dos.flush()
                     socket.close()
                     return@withContext
@@ -346,12 +382,12 @@ object TransferManager {
 
                 archiveCompletedFromMainList()
 
-                dos.writeUTF("ACCEPTED")
+                dos.writeStringUtf8("ACCEPTED")
                 dos.flush()
                 isTransferring.value = true
 
                 for (f in 0 until fileCount) {
-                    val fileName = dis.readUTF()
+                    val fileName = dis.readStringUtf8()
                     val fileSize = dis.readLong()
 
                     val list = fileList.value.toMutableList()
@@ -378,13 +414,21 @@ object TransferManager {
                         outStream.close()
 
                         if (totalRead == fileSize) {
+                            dos.writeStringUtf8("FILE_OK")
+                            dos.flush()
                             updateItem(index, 100, "Success")
                             saveHistoryRecord(context, "Received - Success", fileName)
                         } else {
+                            dos.writeStringUtf8("FILE_ERR")
+                            dos.flush()
                             updateItem(index, 0, "Failed")
                             saveHistoryRecord(context, "Received - Failed", fileName)
                         }
                     } catch (_: Exception) {
+                        try {
+                            dos.writeStringUtf8("FILE_ERR")
+                            dos.flush()
+                        } catch (_: Exception) {}
                         updateItem(index, 0, "Failed")
                         saveHistoryRecord(context, "Received - Failed", fileName)
                         break
@@ -402,7 +446,6 @@ object TransferManager {
         val prefs = context.getSharedPreferences("wifi_share_prefs", Context.MODE_PRIVATE)
         val customUriStr = prefs.getString("receive_folder_uri", null)
 
-        // 1. User selected custom folder from Settings
         if (customUriStr != null) {
             try {
                 val treeUri = Uri.parse(customUriStr)
@@ -416,7 +459,6 @@ object TransferManager {
             } catch (_: Exception) {}
         }
 
-        // 2. Save directly to Internal Storage /WifiSend Received (/storage/emulated/0/WifiSend Received)
         try {
             val defaultDir = File(Environment.getExternalStorageDirectory(), DEFAULT_FOLDER_NAME)
             if (!defaultDir.exists()) defaultDir.mkdirs()
@@ -431,7 +473,6 @@ object TransferManager {
             }
         } catch (_: Exception) {}
 
-        // 3. Fallback on Android 10+ if root storage write is blocked by OS: Downloads/WifiSend Received
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
@@ -444,7 +485,6 @@ object TransferManager {
             }
         }
 
-        // 4. Final fallback
         val fallbackDir = File(context.getExternalFilesDir(null), DEFAULT_FOLDER_NAME)
         if (!fallbackDir.exists()) fallbackDir.mkdirs()
         return FileOutputStream(File(fallbackDir, fileName))
@@ -456,6 +496,27 @@ object TransferManager {
             current[index] = current[index].copy(progress = progress, status = status)
             fileList.value = current
         }
+    }
+
+    private fun resolveExactFileSize(context: Context, uri: Uri, fallbackSize: Long): Long {
+        if (fallbackSize > 0L) return fallbackSize
+        try {
+            context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                if (afd.length > 0L) return afd.length
+            }
+        } catch (_: Exception) {}
+        try {
+            context.contentResolver.openInputStream(uri)?.use { ins ->
+                var count = 0L
+                val buf = ByteArray(65536)
+                var r: Int
+                while (ins.read(buf).also { r = it } != -1) {
+                    count += r
+                }
+                return count
+            }
+        } catch (_: Exception) {}
+        return 0L
     }
 
     private fun getFileNameAndSize(context: Context, uri: Uri): Pair<String, Long> {
@@ -471,6 +532,9 @@ object TransferManager {
                 }
             }
         } catch (_: Exception) {}
+        if (size <= 0L) {
+            size = resolveExactFileSize(context, uri, 0L)
+        }
         return Pair(name, size)
     }
 
