@@ -43,7 +43,7 @@ class SettingsActivity : AppCompatActivity() {
         switchNightMode.isChecked = prefs.getBoolean("night_mode", false)
 
         val savedFolder = prefs.getString("receive_folder_uri", null)
-        tvCurrentFolder.text = savedFolder ?: "/storage/emulated/0/Wifi Send"
+        tvCurrentFolder.text = savedFolder ?: "/storage/emulated/0/WifiShare Received"
 
         loadHistory()
 
