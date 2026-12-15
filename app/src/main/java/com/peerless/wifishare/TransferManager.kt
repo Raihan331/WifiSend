@@ -10,8 +10,13 @@ import android.provider.OpenableColumns
 import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.*
 import java.net.*
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 data class TransferItem(
     val id: String,
@@ -19,7 +24,13 @@ data class TransferItem(
     val size: Long,
     val uri: Uri? = null,
     var progress: Int = 0,
-    var status: String = "Pending" // Pending, Transferring, Success, Failed
+    var status: String = "Pending" // Pending, Waiting Approval, Transferring, Success, Failed
+)
+
+data class IncomingBatchRequest(
+    val fileCount: Int,
+    val totalSizeBytes: Long,
+    val fileNamesPreview: String
 )
 
 object TransferManager {
@@ -29,7 +40,10 @@ object TransferManager {
     val fileList = MutableStateFlow<List<TransferItem>>(emptyList())
     val isPaired = MutableStateFlow(false)
     val isTransferring = MutableStateFlow(false)
-    val connectionEvent = MutableStateFlow<String?>(null) // "Success" or "Failed"
+    val connectionEvent = MutableStateFlow<String?>(null)
+    val incomingRequest = MutableStateFlow<IncomingBatchRequest?>(null)
+
+    private var approvalDeferred: CompletableDeferred<Boolean>? = null
 
     var peerIp: String? = null
     var currentCode: String = ""
@@ -57,7 +71,7 @@ object TransferManager {
                 launch {
                     while (isActive) {
                         val client = serverSocket?.accept() ?: break
-                        handleIncomingClient(context, client)
+                        handleIncomingBatchClient(context, client)
                     }
                 }
 
@@ -132,7 +146,16 @@ object TransferManager {
         }
     }
 
+    // Moves previously completed/failed files out of main screen when a new batch begins
+    fun archiveCompletedFromMainList() {
+        val remaining = fileList.value.filter { it.status == "Pending" || it.status == "Transferring" }
+        fileList.value = remaining
+    }
+
     fun addFilesToSend(context: Context, uris: List<Uri>) {
+        // Archive previous completed batch before adding new files
+        archiveCompletedFromMainList()
+
         val current = fileList.value.toMutableList()
         for (uri in uris) {
             val info = getFileNameAndSize(context, uri)
@@ -152,55 +175,98 @@ object TransferManager {
 
     fun startSendingFiles(context: Context) {
         val targetIp = peerIp ?: return
-        if (fileList.value.isEmpty()) return
+        // Keep only pending/failed items for this batch; clear previously succeeded ones from view
+        val itemsToSend = fileList.value.filter { it.status != "Success" }.toMutableList()
+        if (itemsToSend.isEmpty()) return
+
+        fileList.value = itemsToSend
         isTransferring.value = true
 
         activeJob = scope.launch {
-            val items = fileList.value.toMutableList()
-            for (i in items.indices) {
-                if (!isActive || !isTransferring.value) break
-                val item = items[i]
-                if (item.status == "Success") continue
+            var socket: Socket? = null
+            try {
+                socket = Socket()
+                socket.connect(InetSocketAddress(targetIp, TCP_PORT), 6000)
+                val dos = DataOutputStream(BufferedOutputStream(socket.getOutputStream()))
+                val dis = DataInputStream(BufferedInputStream(socket.getInputStream()))
 
-                updateItem(i, 0, "Transferring")
-                try {
-                    val socket = Socket()
-                    socket.connect(InetSocketAddress(targetIp, TCP_PORT), 5000)
-                    val dos = DataOutputStream(BufferedOutputStream(socket.getOutputStream()))
+                // Step 1: Send batch metadata & wait for Receiver to Accept once for all files
+                val totalSize = itemsToSend.sumOf { it.size }
+                val previewNames = itemsToSend.take(3).joinToString(", ") { it.name } +
+                        if (itemsToSend.size > 3) " +${itemsToSend.size - 3} more" else ""
 
-                    dos.writeUTF(item.name)
-                    dos.writeLong(item.size)
+                dos.writeUTF("BATCH_REQUEST")
+                dos.writeInt(itemsToSend.size)
+                dos.writeLong(totalSize)
+                dos.writeUTF(previewNames)
+                dos.flush()
 
-                    val inputStream = context.contentResolver.openInputStream(item.uri!!)
-                        ?: throw IOException("Cannot open file")
-
-                    val buffer = ByteArray(65536)
-                    var bytesSent = 0L
-                    var read: Int
-
-                    while (inputStream.read(buffer).also { read = it } != -1) {
-                        if (!isActive || !isTransferring.value) {
-                            throw CancellationException("Transfer cancelled")
-                        }
-                        dos.write(buffer, 0, read)
-                        bytesSent += read
-                        val pct = if (item.size > 0) ((bytesSent * 100) / item.size).toInt() else 100
-                        updateItem(i, pct, "Transferring")
-                    }
-
-                    dos.flush()
-                    inputStream.close()
-                    socket.close()
-
-                    updateItem(i, 100, "Success")
-                    saveHistory(context, "Sent: ${item.name} - Success")
-                } catch (e: Exception) {
-                    updateItem(i, item.progress, "Failed")
-                    saveHistory(context, "Sent: ${item.name} - Failed")
+                for (i in itemsToSend.indices) {
+                    updateItem(i, 0, "Waiting Approval")
                 }
+
+                val decision = dis.readUTF()
+                if (decision != "ACCEPTED") {
+                    for (i in itemsToSend.indices) {
+                        updateItem(i, 0, "Failed")
+                        saveHistoryRecord(context, "Sent - Declined", itemsToSend[i].name)
+                    }
+                    connectionEvent.value = "Receiver declined transfer"
+                    isTransferring.value = false
+                    socket.close()
+                    return@launch
+                }
+
+                // Step 2: Stream all files sequentially over the accepted session
+                for (i in itemsToSend.indices) {
+                    if (!isActive || !isTransferring.value) break
+                    val item = itemsToSend[i]
+                    updateItem(i, 0, "Transferring")
+
+                    try {
+                        dos.writeUTF(item.name)
+                        dos.writeLong(item.size)
+
+                        val inputStream = context.contentResolver.openInputStream(item.uri!!)
+                            ?: throw IOException("Cannot open file")
+
+                        val buffer = ByteArray(65536)
+                        var bytesSent = 0L
+                        var read: Int
+
+                        while (inputStream.read(buffer).also { read = it } != -1) {
+                            if (!isActive || !isTransferring.value) {
+                                throw CancellationException("Transfer cancelled")
+                            }
+                            dos.write(buffer, 0, read)
+                            bytesSent += read
+                            val pct = if (item.size > 0) ((bytesSent * 100) / item.size).toInt() else 100
+                            updateItem(i, pct, "Transferring")
+                        }
+
+                        dos.flush()
+                        inputStream.close()
+
+                        updateItem(i, 100, "Success")
+                        saveHistoryRecord(context, "Sent - Success", item.name)
+                    } catch (e: Exception) {
+                        updateItem(i, item.progress, "Failed")
+                        saveHistoryRecord(context, "Sent - Failed", item.name)
+                        throw e
+                    }
+                }
+            } catch (e: Exception) {
+                connectionEvent.value = "Transfer Stopped / Failed"
+            } finally {
+                try { socket?.close() } catch (_: Exception) {}
+                isTransferring.value = false
             }
-            isTransferring.value = false
         }
+    }
+
+    fun respondToIncomingRequest(accept: Boolean) {
+        approvalDeferred?.complete(accept)
+        incomingRequest.value = null
     }
 
     fun cancelTransfer() {
@@ -208,48 +274,86 @@ object TransferManager {
         activeJob?.cancel()
     }
 
-    private suspend fun handleIncomingClient(context: Context, socket: Socket) {
+    private suspend fun handleIncomingBatchClient(context: Context, socket: Socket) {
         withContext(Dispatchers.IO) {
-            val dis = DataInputStream(BufferedInputStream(socket.getInputStream()))
-            var fileName = "unknown_file"
-            var index = -1
             try {
-                fileName = dis.readUTF()
-                val fileSize = dis.readLong()
+                val dis = DataInputStream(BufferedInputStream(socket.getInputStream()))
+                val dos = DataOutputStream(BufferedOutputStream(socket.getOutputStream()))
 
-                val list = fileList.value.toMutableList()
-                index = list.size
-                list.add(TransferItem(System.nanoTime().toString(), fileName, fileSize, null, 0, "Transferring"))
-                fileList.value = list
-
-                val outStream = createOutputStreamForReceivedFile(context, fileName)
-                val buffer = ByteArray(65536)
-                var totalRead = 0L
-
-                while (totalRead < fileSize) {
-                    val toRead = minOf(buffer.size.toLong(), fileSize - totalRead).toInt()
-                    val read = dis.read(buffer, 0, toRead)
-                    if (read == -1) break
-                    outStream.write(buffer, 0, read)
-                    totalRead += read
-                    val pct = if (fileSize > 0) ((totalRead * 100) / fileSize).toInt() else 100
-                    updateItem(index, pct, "Transferring")
+                val header = dis.readUTF()
+                if (header != "BATCH_REQUEST") {
+                    socket.close()
+                    return@withContext
                 }
 
-                outStream.flush()
-                outStream.close()
-                socket.close()
+                val fileCount = dis.readInt()
+                val totalSize = dis.readLong()
+                val previewNames = dis.readUTF()
 
-                if (totalRead == fileSize) {
-                    updateItem(index, 100, "Success")
-                    saveHistory(context, "Received: $fileName - Success")
-                } else {
-                    updateItem(index, 0, "Failed")
-                    saveHistory(context, "Received: $fileName - Failed")
+                // Ask user on UI to Accept or Decline once for the whole batch
+                val deferred = CompletableDeferred<Boolean>()
+                approvalDeferred = deferred
+                incomingRequest.value = IncomingBatchRequest(fileCount, totalSize, previewNames)
+
+                val accepted = deferred.await()
+                if (!accepted) {
+                    dos.writeUTF("DECLINED")
+                    dos.flush()
+                    socket.close()
+                    return@withContext
                 }
-            } catch (e: Exception) {
-                if (index >= 0) updateItem(index, 0, "Failed")
-                saveHistory(context, "Received: $fileName - Failed")
+
+                // Clear previous completed batch from main list so only current running batch shows
+                archiveCompletedFromMainList()
+
+                dos.writeUTF("ACCEPTED")
+                dos.flush()
+                isTransferring.value = true
+
+                for (f in 0 until fileCount) {
+                    val fileName = dis.readUTF()
+                    val fileSize = dis.readLong()
+
+                    val list = fileList.value.toMutableList()
+                    val index = list.size
+                    list.add(TransferItem(System.nanoTime().toString(), fileName, fileSize, null, 0, "Transferring"))
+                    fileList.value = list
+
+                    try {
+                        val outStream = createOutputStreamForReceivedFile(context, fileName)
+                        val buffer = ByteArray(65536)
+                        var totalRead = 0L
+
+                        while (totalRead < fileSize) {
+                            val toRead = minOf(buffer.size.toLong(), fileSize - totalRead).toInt()
+                            val read = dis.read(buffer, 0, toRead)
+                            if (read == -1) break
+                            outStream.write(buffer, 0, read)
+                            totalRead += read
+                            val pct = if (fileSize > 0) ((totalRead * 100) / fileSize).toInt() else 100
+                            updateItem(index, pct, "Transferring")
+                        }
+
+                        outStream.flush()
+                        outStream.close()
+
+                        if (totalRead == fileSize) {
+                            updateItem(index, 100, "Success")
+                            saveHistoryRecord(context, "Received - Success", fileName)
+                        } else {
+                            updateItem(index, 0, "Failed")
+                            saveHistoryRecord(context, "Received - Failed", fileName)
+                        }
+                    } catch (e: Exception) {
+                        updateItem(index, 0, "Failed")
+                        saveHistoryRecord(context, "Received - Failed", fileName)
+                        break
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                isTransferring.value = false
+                try { socket.close() } catch (_: Exception) {}
             }
         }
     }
@@ -258,7 +362,6 @@ object TransferManager {
         val prefs = context.getSharedPreferences("wifi_share_prefs", Context.MODE_PRIVATE)
         val customUriStr = prefs.getString("receive_folder_uri", null)
 
-        // 1. User selected custom folder from Settings
         if (customUriStr != null) {
             try {
                 val treeUri = Uri.parse(customUriStr)
@@ -272,7 +375,6 @@ object TransferManager {
             } catch (_: Exception) {}
         }
 
-        // 2. Try /storage/emulated/0/Wifi Send directly (Works on Android 9 & below, or if permitted)
         try {
             val defaultDir = File(Environment.getExternalStorageDirectory(), "Wifi Send")
             if (!defaultDir.exists()) defaultDir.mkdirs()
@@ -287,7 +389,6 @@ object TransferManager {
             }
         } catch (_: Exception) {}
 
-        // 3. Permissionless MediaStore save to Downloads/Wifi Send on Android 10+ (No All Files Access needed)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
@@ -300,7 +401,6 @@ object TransferManager {
             }
         }
 
-        // 4. Final fallback to app-specific external directory
         val fallbackDir = File(context.getExternalFilesDir(null), "Wifi Send")
         if (!fallbackDir.exists()) fallbackDir.mkdirs()
         return FileOutputStream(File(fallbackDir, fileName))
@@ -328,15 +428,30 @@ object TransferManager {
         return Pair(name, size)
     }
 
-    private fun saveHistory(context: Context, entry: String) {
+    fun saveHistoryRecord(context: Context, status: String, fileName: String) {
         val prefs = context.getSharedPreferences("wifi_share_prefs", Context.MODE_PRIVATE)
-        val old = prefs.getString("history", "") ?: ""
-        val updated = if (old.isEmpty()) entry else "$entry\n$old"
-        prefs.edit().putString("history", updated).apply()
+        val existing = prefs.getString("history_json", "[]") ?: "[]"
+        val arr = try { JSONArray(existing) } catch (_: Exception) { JSONArray() }
+
+        val timeStr = SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()).format(Date())
+        val obj = JSONObject().apply {
+            put("id", System.nanoTime().toString())
+            put("status", status)
+            put("name", fileName)
+            put("time", timeStr)
+        }
+
+        val newArr = JSONArray()
+        newArr.put(obj)
+        for (i in 0 until arr.length()) {
+            newArr.put(arr.getJSONObject(i))
+        }
+        prefs.edit().putString("history_json", newArr.toString()).apply()
     }
 
     fun stopAll() {
         activeJob?.cancel()
+        approvalDeferred?.cancel()
         try { serverSocket?.close() } catch (_: Exception) {}
         try { udpSocket?.close() } catch (_: Exception) {}
         isTransferring.value = false
