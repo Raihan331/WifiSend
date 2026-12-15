@@ -11,13 +11,26 @@ android {
         applicationId "com.peerless.wifishare"
         minSdk 26
         targetSdk 34
-        versionCode 1
-        versionName "1.0"
+        versionCode 2
+        versionName "1.1"
+    }
+
+    signingConfigs {
+        release {
+            storeFile file("../peerless.keystore")
+            storePassword "peerlesspass"
+            keyAlias "peerlesskey"
+            keyPassword "peerlesspass"
+        }
     }
 
     buildTypes {
         release {
             minifyEnabled false
+            signingConfig signingConfigs.release
+        }
+        debug {
+            signingConfig signingConfigs.release
         }
     }
     compileOptions {
