@@ -1,8 +1,11 @@
 package com.peerless.wifishare
 
+import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.*
@@ -45,14 +48,12 @@ object TransferManager {
 
         activeJob = scope.launch {
             try {
-                // UDP Listener for Pairing Discovery (Works on Wi-Fi & Hotspot without internet)
                 udpSocket = DatagramSocket(null).apply {
                     reuseAddress = true
                     bind(InetSocketAddress(UDP_PORT))
                 }
                 serverSocket = ServerSocket(TCP_PORT)
 
-                // Accept TCP connections in parallel
                 launch {
                     while (isActive) {
                         val client = serverSocket?.accept() ?: break
@@ -94,14 +95,12 @@ object TransferManager {
                 }
                 val message = "PAIR:$code".toByteArray()
 
-                // Send broadcast to 255.255.255.255 and Hotspot gateway 192.168.43.1 / 192.168.49.1
                 val targets = mutableListOf(
                     InetAddress.getByName("255.255.255.255"),
                     InetAddress.getByName("192.168.43.1"),
                     InetAddress.getByName("192.168.137.1")
                 )
 
-                // Also add interface specific broadcast addresses
                 NetworkInterface.getNetworkInterfaces()?.toList()?.forEach { netIf ->
                     netIf.interfaceAddresses.forEach { addr ->
                         addr.broadcast?.let { targets.add(it) }
@@ -175,7 +174,7 @@ object TransferManager {
                     val inputStream = context.contentResolver.openInputStream(item.uri!!)
                         ?: throw IOException("Cannot open file")
 
-                    val buffer = ByteArray(65536) // 64KB chunk for high speed
+                    val buffer = ByteArray(65536)
                     var bytesSent = 0L
                     var read: Int
 
@@ -259,6 +258,7 @@ object TransferManager {
         val prefs = context.getSharedPreferences("wifi_share_prefs", Context.MODE_PRIVATE)
         val customUriStr = prefs.getString("receive_folder_uri", null)
 
+        // 1. User selected custom folder from Settings
         if (customUriStr != null) {
             try {
                 val treeUri = Uri.parse(customUriStr)
@@ -272,16 +272,38 @@ object TransferManager {
             } catch (_: Exception) {}
         }
 
-        // Default folder: /storage/emulated/0/Wifi Send
-        val defaultDir = File(Environment.getExternalStorageDirectory(), "Wifi Send")
-        if (!defaultDir.exists()) defaultDir.mkdirs()
-        var outFile = File(defaultDir, fileName)
-        var counter = 1
-        while (outFile.exists()) {
-            outFile = File(defaultDir, "($counter)_$fileName")
-            counter++
+        // 2. Try /storage/emulated/0/Wifi Send directly (Works on Android 9 & below, or if permitted)
+        try {
+            val defaultDir = File(Environment.getExternalStorageDirectory(), "Wifi Send")
+            if (!defaultDir.exists()) defaultDir.mkdirs()
+            if (defaultDir.exists() && defaultDir.canWrite()) {
+                var outFile = File(defaultDir, fileName)
+                var counter = 1
+                while (outFile.exists()) {
+                    outFile = File(defaultDir, "($counter)_$fileName")
+                    counter++
+                }
+                return FileOutputStream(outFile)
+            }
+        } catch (_: Exception) {}
+
+        // 3. Permissionless MediaStore save to Downloads/Wifi Send on Android 10+ (No All Files Access needed)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Wifi Send")
+            }
+            val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            if (uri != null) {
+                return context.contentResolver.openOutputStream(uri)!!
+            }
         }
-        return FileOutputStream(outFile)
+
+        // 4. Final fallback to app-specific external directory
+        val fallbackDir = File(context.getExternalFilesDir(null), "Wifi Send")
+        if (!fallbackDir.exists()) fallbackDir.mkdirs()
+        return FileOutputStream(File(fallbackDir, fileName))
     }
 
     private fun updateItem(index: Int, progress: Int, status: String) {
