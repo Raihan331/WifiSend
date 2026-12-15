@@ -36,6 +36,7 @@ data class IncomingBatchRequest(
 object TransferManager {
     const val UDP_PORT = 45678
     const val TCP_PORT = 45679
+    const val DEFAULT_FOLDER_NAME = "WifiShare Received"
 
     val fileList = MutableStateFlow<List<TransferItem>>(emptyList())
     val isPaired = MutableStateFlow(false)
@@ -54,7 +55,6 @@ object TransferManager {
     private var activeJob: Job? = null
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
-    // Safely resets sockets, pairing, and pending requests when switching between Send and Receive
     fun resetForModeSwitch() {
         stopAll()
         peerIp = null
@@ -74,7 +74,6 @@ object TransferManager {
 
         activeJob = scope.launch {
             try {
-                // Brief pause to allow OS to release previous UDP/TCP ports cleanly
                 delay(150)
 
                 val udp = DatagramSocket(null).apply {
@@ -89,7 +88,6 @@ object TransferManager {
                 }
                 serverSocket = tcp
 
-                // Accept TCP connections in a child coroutine
                 launch {
                     while (isActive && !tcp.isClosed) {
                         try {
@@ -404,6 +402,7 @@ object TransferManager {
         val prefs = context.getSharedPreferences("wifi_share_prefs", Context.MODE_PRIVATE)
         val customUriStr = prefs.getString("receive_folder_uri", null)
 
+        // 1. User selected custom folder from Settings
         if (customUriStr != null) {
             try {
                 val treeUri = Uri.parse(customUriStr)
@@ -417,8 +416,9 @@ object TransferManager {
             } catch (_: Exception) {}
         }
 
+        // 2. Save directly to Internal Storage /WifiShare Received (/storage/emulated/0/WifiShare Received)
         try {
-            val defaultDir = File(Environment.getExternalStorageDirectory(), "Wifi Send")
+            val defaultDir = File(Environment.getExternalStorageDirectory(), DEFAULT_FOLDER_NAME)
             if (!defaultDir.exists()) defaultDir.mkdirs()
             if (defaultDir.exists() && defaultDir.canWrite()) {
                 var outFile = File(defaultDir, fileName)
@@ -431,11 +431,12 @@ object TransferManager {
             }
         } catch (_: Exception) {}
 
+        // 3. Fallback on Android 10+ if root storage write is blocked by OS: Downloads/WifiShare Received
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
                 put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
-                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Wifi Send")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/" + DEFAULT_FOLDER_NAME)
             }
             val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
             if (uri != null) {
@@ -443,7 +444,8 @@ object TransferManager {
             }
         }
 
-        val fallbackDir = File(context.getExternalFilesDir(null), "Wifi Send")
+        // 4. Final fallback
+        val fallbackDir = File(context.getExternalFilesDir(null), DEFAULT_FOLDER_NAME)
         if (!fallbackDir.exists()) fallbackDir.mkdirs()
         return FileOutputStream(File(fallbackDir, fileName))
     }
