@@ -292,12 +292,14 @@ object TransferManager {
 
                         val buffer = ByteArray(65536)
                         var bytesSent = 0L
-                        var read: Int
+                        var read = 0
 
-                        while (bytesSent < exactSize && inputStream.read(buffer).also { read = it } != -1) {
+                        while (bytesSent < exactSize) {
                             if (!isActive || !isTransferring.value) {
                                 throw CancellationException("Transfer cancelled")
                             }
+                            read = inputStream.read(buffer)
+                            if (read == -1) break
                             val toWrite = minOf(read.toLong(), exactSize - bytesSent).toInt()
                             dos.write(buffer, 0, toWrite)
                             bytesSent += toWrite
