@@ -36,7 +36,7 @@ data class IncomingBatchRequest(
 object TransferManager {
     const val UDP_PORT = 45678
     const val TCP_PORT = 45679
-    const val DEFAULT_FOLDER_NAME = "WifiShare Received"
+    const val DEFAULT_FOLDER_NAME = "WifiSend Received"
 
     val fileList = MutableStateFlow<List<TransferItem>>(emptyList())
     val isPaired = MutableStateFlow(false)
@@ -416,7 +416,7 @@ object TransferManager {
             } catch (_: Exception) {}
         }
 
-        // 2. Save directly to Internal Storage /WifiShare Received (/storage/emulated/0/WifiShare Received)
+        // 2. Save directly to Internal Storage /WifiSend Received (/storage/emulated/0/WifiSend Received)
         try {
             val defaultDir = File(Environment.getExternalStorageDirectory(), DEFAULT_FOLDER_NAME)
             if (!defaultDir.exists()) defaultDir.mkdirs()
@@ -431,7 +431,7 @@ object TransferManager {
             }
         } catch (_: Exception) {}
 
-        // 3. Fallback on Android 10+ if root storage write is blocked by OS: Downloads/WifiShare Received
+        // 3. Fallback on Android 10+ if root storage write is blocked by OS: Downloads/WifiSend Received
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
