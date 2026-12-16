@@ -19,10 +19,12 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Generate or Use Persistent Keystore
+      - name: Decode Keystore from Secrets
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
-          if [ ! -f peerless.keystore ]; then
-            keytool -genkeypair -v -keystore peerless.keystore -alias wifisendkey906 -keyalg RSA -keysize 2048 -validity 10000 -storepass wifisend906 -keypass wifisend906 -dname "CN=PEERLESS, OU=Dev, O=PEERLESS, L=Dhaka, S=Dhaka, C=BD"
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > peerless.keystore
           fi
 
       - name: Setup Gradle
@@ -31,12 +33,14 @@ jobs:
           gradle-version: '8.5'
 
       - name: Build Signed APK
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: gradle assembleDebug --stacktrace
 
-      - name: Upload APK and Keystore
+      - name: Upload Signed APK
         uses: actions/upload-artifact@v4
         with:
           name: WifiSend-Signed-APK
-          path: |
-            app/build/outputs/apk/debug/app-debug.apk
-            peerless.keystore
+          path: app/build/outputs/apk/debug/app-debug.apk
