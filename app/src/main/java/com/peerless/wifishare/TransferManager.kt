@@ -25,7 +25,9 @@ data class TransferItem(
     val size: Long,
     val uri: Uri? = null,
     var progress: Int = 0,
-    var status: String = "Pending"
+    var status: String = "Pending",
+    val isReceived: Boolean = false,
+    val savedFolderPath: String? = null
 )
 
 data class IncomingBatchRequest(
@@ -287,7 +289,8 @@ object TransferManager {
                         size = info.second,
                         uri = uri,
                         progress = 0,
-                        status = "Pending"
+                        status = "Pending",
+                        isReceived = false
                     )
                 )
             } catch (_: Exception) {}
@@ -296,14 +299,12 @@ object TransferManager {
     }
 
     private suspend fun establishOutgoingOrReverseSocket(targetIp: String): Socket {
-        // 1. Try direct TCP connect to Receiver
         try {
             val direct = Socket()
             direct.connect(InetSocketAddress(targetIp, TCP_PORT), 3500)
             return direct
         } catch (_: Exception) {}
 
-        // 2. Fallback: Ask PC Receiver via UDP to connect outbound to Phone's TCP port (bypasses Public Firewall)
         val tempServer = ServerSocket().apply {
             reuseAddress = true
             soTimeout = 7000
@@ -484,11 +485,21 @@ object TransferManager {
 
                     val list = fileList.value.toMutableList()
                     val index = list.size
-                    list.add(TransferItem(System.nanoTime().toString(), fileName, fileSize, null, 0, "Transferring"))
+                    list.add(
+                        TransferItem(
+                            id = System.nanoTime().toString(),
+                            name = fileName,
+                            size = fileSize,
+                            uri = null,
+                            progress = 0,
+                            status = "Transferring",
+                            isReceived = true
+                        )
+                    )
                     fileList.value = list
 
                     try {
-                        val outStream = createOutputStreamForReceivedFile(context, fileName)
+                        val (outStream, savedFolder) = createOutputStreamForReceivedFile(context, fileName)
                         val buffer = ByteArray(65536)
                         var totalRead = 0L
 
@@ -499,7 +510,7 @@ object TransferManager {
                             outStream.write(buffer, 0, read)
                             totalRead += read
                             val pct = if (fileSize > 0) ((totalRead * 100) / fileSize).toInt() else 100
-                            updateItem(index, pct, "Transferring")
+                            updateItem(index, pct, "Transferring", savedFolder)
                         }
 
                         outStream.flush()
@@ -508,12 +519,12 @@ object TransferManager {
                         if (totalRead == fileSize) {
                             writeStringUtf8(dos, "FILE_OK")
                             dos.flush()
-                            updateItem(index, 100, "Success")
+                            updateItem(index, 100, "Success", savedFolder)
                             saveHistoryRecord(context, "Received - Success", fileName)
                         } else {
                             writeStringUtf8(dos, "FILE_ERR")
                             dos.flush()
-                            updateItem(index, 0, "Failed")
+                            updateItem(index, 0, "Failed", savedFolder)
                             saveHistoryRecord(context, "Received - Failed", fileName)
                         }
                     } catch (_: Exception) {
@@ -534,7 +545,7 @@ object TransferManager {
         }
     }
 
-    private fun createOutputStreamForReceivedFile(context: Context, fileName: String): OutputStream {
+    private fun createOutputStreamForReceivedFile(context: Context, fileName: String): Pair<OutputStream, String> {
         val prefs = context.getSharedPreferences("wifi_share_prefs", Context.MODE_PRIVATE)
         val customUriStr = prefs.getString("receive_folder_uri", null)
 
@@ -545,7 +556,7 @@ object TransferManager {
                 if (pickedDir != null && pickedDir.canWrite()) {
                     val newFile = pickedDir.createFile("application/octet-stream", fileName)
                     if (newFile != null) {
-                        return context.contentResolver.openOutputStream(newFile.uri)!!
+                        return Pair(context.contentResolver.openOutputStream(newFile.uri)!!, customUriStr)
                     }
                 }
             } catch (_: Exception) {}
@@ -561,7 +572,7 @@ object TransferManager {
                     outFile = File(defaultDir, "($counter)_$fileName")
                     counter++
                 }
-                return FileOutputStream(outFile)
+                return Pair(FileOutputStream(outFile), defaultDir.absolutePath)
             }
         } catch (_: Exception) {}
 
@@ -573,19 +584,28 @@ object TransferManager {
             }
             val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
             if (uri != null) {
-                return context.contentResolver.openOutputStream(uri)!!
+                val dlFolder = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                    DEFAULT_FOLDER_NAME
+                ).absolutePath
+                return Pair(context.contentResolver.openOutputStream(uri)!!, dlFolder)
             }
         }
 
         val fallbackDir = File(context.getExternalFilesDir(null), DEFAULT_FOLDER_NAME)
         if (!fallbackDir.exists()) fallbackDir.mkdirs()
-        return FileOutputStream(File(fallbackDir, fileName))
+        return Pair(FileOutputStream(File(fallbackDir, fileName)), fallbackDir.absolutePath)
     }
 
-    private fun updateItem(index: Int, progress: Int, status: String) {
+    private fun updateItem(index: Int, progress: Int, status: String, savedFolder: String? = null) {
         val current = fileList.value.toMutableList()
         if (index in current.indices) {
-            current[index] = current[index].copy(progress = progress, status = status)
+            val old = current[index]
+            current[index] = old.copy(
+                progress = progress,
+                status = status,
+                savedFolderPath = savedFolder ?: old.savedFolderPath
+            )
             fileList.value = current
         }
     }
