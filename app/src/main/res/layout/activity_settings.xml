@@ -1,46 +1,110 @@
-name: Build Signed WifiSend APK
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:padding="16dp">
 
-on:
-  push:
-    branches: [ "main", "master" ]
-  workflow_dispatch:
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Settings"
+        android:textColor="@color/sky_blue"
+        android:textSize="22sp"
+        android:textStyle="bold" />
 
-jobs:
-  build:
-    runs-on: ubuntu-latest
+    <!-- App Lock -->
+    <Switch
+        android:id="@+id/switchAppLock"
+        android:layout_width="match_parent"
+        android:layout_height="48dp"
+        android:layout_marginTop="16dp"
+        android:text="Enable Device Lock Security"
+        android:textSize="16sp" />
 
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+    <!-- Night Mode -->
+    <Switch
+        android:id="@+id/switchNightMode"
+        android:layout_width="match_parent"
+        android:layout_height="48dp"
+        android:layout_marginTop="8dp"
+        android:text="Night Mode"
+        android:textSize="16sp" />
 
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          java-version: '17'
-          distribution: 'temurin'
+    <!-- Receive Folder Selection -->
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="16dp"
+        android:text="Receive Folder Location:"
+        android:textStyle="bold" />
 
-      - name: Decode Keystore from Secrets
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-        run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 -d > peerless.keystore
-          fi
+    <TextView
+        android:id="@+id/tvCurrentFolder"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:text="/storage/emulated/0/WifiSend Received"
+        android:textColor="@color/sky_blue" />
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v3
-        with:
-          gradle-version: '8.5'
+    <Button
+        android:id="@+id/btnChangeFolder"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:backgroundTint="@color/sky_blue"
+        android:text="Change Receive Folder"
+        android:textColor="@color/white" />
 
-      - name: Build Signed APK
-        env:
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: gradle assembleDebug --stacktrace
+    <!-- Transfer History Header + Clear Button -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="20dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
 
-      - name: Upload Signed APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: WifiSend-Signed-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="File Transfer History"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+
+        <Button
+            android:id="@+id/btnClearHistory"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:backgroundTint="@color/sky_blue"
+            android:text="Clear History"
+            android:textColor="@color/white" />
+    </LinearLayout>
+
+    <ScrollView
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_marginTop="8dp"
+        android:layout_weight="1">
+
+        <TextView
+            android:id="@+id/tvHistoryList"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="No transfer history yet."
+            android:textSize="14sp" />
+    </ScrollView>
+
+    <!-- App Version Display -->
+    <TextView
+        android:id="@+id/tvAppVersion"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:gravity="center"
+        android:text="App Version: 1.0"
+        android:textColor="@color/gray_text"
+        android:textSize="13sp"
+        android:textStyle="bold" />
+
+</LinearLayout>
