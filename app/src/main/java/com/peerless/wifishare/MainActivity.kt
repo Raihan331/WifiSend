@@ -6,6 +6,8 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.DocumentsContract
 import android.text.format.Formatter
 import android.view.LayoutInflater
 import android.view.View
@@ -24,6 +26,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import kotlinx.coroutines.launch
+import java.io.File
 import java.net.NetworkInterface
 import kotlin.random.Random
 
@@ -40,7 +43,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnStartTransfer: Button
     private lateinit var adapter: FileAdapter
 
-    private var currentMode = "NONE" // SEND or RECEIVE
+    private var currentMode = "NONE"
     private var isAuthenticated = false
     private var approvalDialog: AlertDialog? = null
 
@@ -71,7 +74,9 @@ class MainActivity : AppCompatActivity() {
         btnStartTransfer = findViewById(R.id.btnStartTransfer)
 
         val rvFileList = findViewById<RecyclerView>(R.id.rvFileList)
-        adapter = FileAdapter()
+        adapter = FileAdapter { item ->
+            openReceivedFolderLocation(item)
+        }
         rvFileList.layoutManager = LinearLayoutManager(this)
         rvFileList.adapter = adapter
 
@@ -79,7 +84,6 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.startForegroundService(this, Intent(this, TransferService::class.java))
         } catch (_: Exception) {}
 
-        // Send Button
         findViewById<Button>(R.id.btnSend).setOnClickListener {
             if (currentMode != "SEND") {
                 safeDismissDialog()
@@ -90,7 +94,6 @@ class MainActivity : AppCompatActivity() {
             refreshUIState()
         }
 
-        // Receive Button
         findViewById<Button>(R.id.btnReceive).setOnClickListener {
             if (currentMode != "RECEIVE") {
                 safeDismissDialog()
@@ -103,17 +106,14 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Setting Button
         findViewById<Button>(R.id.btnSettings).setOnClickListener {
             startActivity(Intent(this, SettingsActivity::class.java))
         }
 
-        // Transfer History Button
         findViewById<Button>(R.id.btnTransferHistory).setOnClickListener {
             startActivity(Intent(this, HistoryActivity::class.java))
         }
 
-        // Transparent Help Button
         findViewById<Button>(R.id.btnHelp).setOnClickListener {
             AlertDialog.Builder(this)
                 .setTitle("How to Connect Two Devices")
@@ -127,7 +127,6 @@ class MainActivity : AppCompatActivity() {
                 .show()
         }
 
-        // New Code Button
         btnNewCode.setOnClickListener {
             if (isWifiOrHotspotReady()) {
                 generateAndStartReceiver()
@@ -136,7 +135,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Connect Button
         btnConnect.setOnClickListener {
             val code = etReceiverCode.text.toString().trim()
             if (code.length != 6) {
@@ -146,12 +144,10 @@ class MainActivity : AppCompatActivity() {
             TransferManager.connectToReceiver(code)
         }
 
-        // Select Files Button
         findViewById<Button>(R.id.btnSelectFiles).setOnClickListener {
             filePickerLauncher.launch(arrayOf("*/*"))
         }
 
-        // Start / Cancel Transferring Button
         btnStartTransfer.setOnClickListener {
             if (TransferManager.isTransferring.value) {
                 TransferManager.cancelTransfer()
@@ -166,6 +162,58 @@ class MainActivity : AppCompatActivity() {
         }
 
         observeStates()
+    }
+
+    private fun openReceivedFolderLocation(item: TransferItem) {
+        val savedPath = item.savedFolderPath
+        // 1. If user picked a custom folder via SAF (content:// URI)
+        if (savedPath != null && savedPath.startsWith("content://")) {
+            try {
+                val treeUri = Uri.parse(savedPath)
+                val docId = DocumentsContract.getTreeDocumentId(treeUri)
+                val dirUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(dirUri, DocumentsContract.Document.MIME_TYPE_DIR)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                startActivity(intent)
+                return
+            } catch (_: Exception) {}
+        }
+
+        // 2. Determine folder path in Internal Storage
+        val targetDir = if (!savedPath.isNullOrEmpty() && !savedPath.startsWith("content://")) {
+            File(savedPath)
+        } else {
+            val rootDir = File(Environment.getExternalStorageDirectory(), TransferManager.DEFAULT_FOLDER_NAME)
+            if (rootDir.exists()) rootDir else File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                TransferManager.DEFAULT_FOLDER_NAME
+            )
+        }
+        if (!targetDir.exists()) targetDir.mkdirs()
+
+        // 3. Open in Android File Manager directly to that folder
+        try {
+            val relPath = targetDir.absolutePath
+                .removePrefix(Environment.getExternalStorageDirectory().absolutePath)
+                .trimStart('/')
+            val encodedPath = Uri.encode(relPath)
+            val docUri = Uri.parse("content://com.android.externalstorage.documents/document/primary%3A$encodedPath")
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(docUri, DocumentsContract.Document.MIME_TYPE_DIR)
+            }
+            startActivity(intent)
+        } catch (_: Exception) {
+            try {
+                val fallbackIntent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                    setDataAndType(Uri.parse(targetDir.absolutePath), "*/*")
+                }
+                startActivity(Intent.createChooser(fallbackIntent, "Open Folder: ${targetDir.name}"))
+            } catch (_: Exception) {
+                Toast.makeText(this, "Saved in: ${targetDir.absolutePath}", Toast.LENGTH_LONG).show()
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -349,7 +397,7 @@ class MainActivity : AppCompatActivity() {
                 }
             })
             val info = BiometricPrompt.PromptInfo.Builder()
-                .setTitle("Wifi Share Locked")
+                .setTitle("WifiSend Locked")
                 .setSubtitle("Authenticate with device lock to continue")
                 .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_WEAK or BiometricManager.Authenticators.DEVICE_CREDENTIAL)
                 .build()
@@ -365,7 +413,9 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    class FileAdapter : RecyclerView.Adapter<FileAdapter.VH>() {
+    class FileAdapter(
+        private val onOpenClick: (TransferItem) -> Unit
+    ) : RecyclerView.Adapter<FileAdapter.VH>() {
         private var list: List<TransferItem> = emptyList()
 
         fun submitList(newList: List<TransferItem>) {
@@ -375,6 +425,7 @@ class MainActivity : AppCompatActivity() {
 
         class VH(v: View) : RecyclerView.ViewHolder(v) {
             val tvStatus: TextView = v.findViewById(R.id.tvFileStatus)
+            val btnOpen: Button = v.findViewById(R.id.btnOpenLocation)
             val tvName: TextView = v.findViewById(R.id.tvFileName)
             val pb: ProgressBar = v.findViewById(R.id.progressBar)
         }
@@ -395,6 +446,14 @@ class MainActivity : AppCompatActivity() {
                 "Success" -> "Success (100%)"
                 "Failed" -> "Failed (${item.progress}%)"
                 else -> item.status
+            }
+
+            if (item.isReceived && item.status == "Success") {
+                holder.btnOpen.visibility = View.VISIBLE
+                holder.btnOpen.setOnClickListener { onOpenClick(item) }
+            } else {
+                holder.btnOpen.visibility = View.GONE
+                holder.btnOpen.setOnClickListener(null)
             }
         }
 
