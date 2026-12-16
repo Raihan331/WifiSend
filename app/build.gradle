@@ -15,12 +15,12 @@ android {
         versionName "1.1"
     }
 
-    signingConfigs {
+        signingConfigs {
         release {
             storeFile file("../peerless.keystore")
-            storePassword "peerlesspass"
-            keyAlias "peerlesskey"
-            keyPassword "peerlesspass"
+            storePassword System.getenv("KEYSTORE_PASSWORD") ?: "wifisend906"
+            keyAlias System.getenv("KEY_ALIAS") ?: "wifisendkey906"
+            keyPassword System.getenv("KEY_PASSWORD") ?: "wifisend906"
         }
     }
 
