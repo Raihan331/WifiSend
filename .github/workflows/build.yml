@@ -1,4 +1,4 @@
-name: Build WifiSend APK
+name: Build Signed WifiSend APK
 
 on:
   push:
@@ -19,10 +19,10 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Ensure Persistent Keystore
+      - name: Generate or Use Persistent Keystore
         run: |
           if [ ! -f peerless.keystore ]; then
-            keytool -genkeypair -v -keystore peerless.keystore -alias peerlesskey -keyalg RSA -keysize 2048 -validity 10000 -storepass peerlesspass -keypass peerlesspass -dname "CN=PEERLESS, OU=Dev, O=PEERLESS, L=Dhaka, S=Dhaka, C=BD"
+            keytool -genkeypair -v -keystore peerless.keystore -alias wifisendkey906 -keyalg RSA -keysize 2048 -validity 10000 -storepass wifisend906 -keypass wifisend906 -dname "CN=PEERLESS, OU=Dev, O=PEERLESS, L=Dhaka, S=Dhaka, C=BD"
           fi
 
       - name: Setup Gradle
